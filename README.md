@@ -124,20 +124,17 @@ which is not sufficiently precise to apply the 0.001 m primary tie tolerance
 consistently. The validation result still decides validity; the recomputation
 is only for ranking and uses the same geometry abstraction.
 
-Primary metrics are ordered exactly (length ascending for `shortest`, clearance
-descending for `clearance`). To avoid a non-transitive pairwise tolerance
-comparator, tie groups are formed from the best remaining primary value as an
-anchor; following values within 0.001 m of that anchor join the group. Each
-group is then ordered by clearance/length descending, fewer waypoints,
-lexicographic waypoint order, and candidate ID. This is deterministic even
-when tolerance relationships overlap. If clearance is unavailable because the
-scene has no obstacles, clearance preference falls back to shorter length and
-the ratio is unavailable; a zero-length route also has an unavailable ratio
-instead of dividing by zero.
+For `shortest`, routes are ranked by ascending length; for `clearance`, they
+are ranked by descending minimum obstacle clearance. Primary values within
+0.001 m, including the boundary, are tied. A tie is resolved by greater
+absolute clearance for `shortest` or shorter length for `clearance`, then fewer
+waypoints, then lexicographic waypoint order. Candidate ID is only a final
+deterministic fallback when all specified criteria match.
 
-These ranking rules apply to both preferences: shortest length or greatest
-minimum clearance is the primary metric, with values within 0.001 m treated as
-tied. Ties are resolved by clearance/length descending, fewer waypoints, then
-lexicographic waypoint order. The anchored tie-group strategy above applies
-this tolerance deterministically without relying on a non-transitive
-pairwise comparator.
+To avoid a non-transitive pairwise tolerance comparator, tie groups are formed
+from the best remaining primary value as an anchor; following values within
+0.001 m of that anchor join the group. This means a chain of overlapping
+near-ties does not merge candidates outside the anchor's tolerance. If minimum
+clearance is undefined because the scene has no obstacles, clearance preference
+falls back to shorter length without assigning a synthetic clearance value;
+the reported minimum clearance remains null.

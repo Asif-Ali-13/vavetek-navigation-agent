@@ -29,7 +29,6 @@ class _RankableCandidate:
     validation: RouteValidationResult
     length_m: float
     min_clearance_m: float | None
-    clearance_per_metre: float | None
 
     @property
     def waypoint_order(self) -> tuple[tuple[float, float, float], ...]:
@@ -172,8 +171,7 @@ class GeometricRouteSelector:
     ) -> _RankableCandidate:
         length = self._geometry.route_length(candidate.waypoints)
         clearance = self._minimum_clearance(scene, candidate.waypoints)
-        ratio = clearance / length if clearance is not None and length > 0 else None
-        return _RankableCandidate(candidate, validation, length, clearance, ratio)
+        return _RankableCandidate(candidate, validation, length, clearance)
 
     def _minimum_clearance(
         self, scene: Scene, waypoints: Sequence[Point]
@@ -191,7 +189,12 @@ class GeometricRouteSelector:
         candidates: Sequence[_RankableCandidate],
         preference: str,
     ) -> tuple[_RankableCandidate, ...]:
-        """Rank using exact metrics and anchored, non-overlapping tie groups."""
+        """Rank by assignment metrics using anchored, non-overlapping tie groups.
+
+        Each group is anchored to its best remaining primary value, so a chain
+        of overlapping near-ties cannot make the tolerance comparison
+        non-transitive. The 0.001 m boundary is inclusive.
+        """
         if preference == "clearance" and any(
             candidate.min_clearance_m is not None for candidate in candidates
         ):
@@ -207,6 +210,8 @@ class GeometricRouteSelector:
             )
             primary = "clearance"
         else:
+            # With no defined obstacle clearance, clearance preference falls
+            # back to route length without assigning a synthetic clearance.
             ordered = sorted(
                 candidates,
                 key=lambda candidate: (
@@ -216,6 +221,10 @@ class GeometricRouteSelector:
             )
             primary = "length"
 
+        if preference == "clearance":
+            secondary = "length" if primary == "clearance" else None
+        else:
+            secondary = "clearance"
         ranked: list[_RankableCandidate] = []
         remaining = list(ordered)
         while remaining:
@@ -226,12 +235,22 @@ class GeometricRouteSelector:
                 if anchor_value is None:
                     if value is not None:
                         break
-                elif value is None or abs(anchor_value - value) > _PRIMARY_TIE_TOLERANCE_M:
+                elif (
+                    value is None
+                    or abs(anchor_value - value) > _PRIMARY_TIE_TOLERANCE_M
+                ):
                     break
                 group_size += 1
             group = remaining[:group_size]
             del remaining[:group_size]
-            ranked.extend(sorted(group, key=cls._secondary_sort_key))
+            ranked.extend(
+                sorted(
+                    group,
+                    key=lambda candidate: cls._secondary_sort_key(
+                        candidate, secondary
+                    ),
+                )
+            )
         return tuple(ranked)
 
     @staticmethod
@@ -245,11 +264,18 @@ class GeometricRouteSelector:
     @staticmethod
     def _secondary_sort_key(
         candidate: _RankableCandidate,
+        secondary: str | None,
     ) -> tuple[bool, float, int, tuple[tuple[float, float, float], ...], str]:
-        ratio = candidate.clearance_per_metre
+        """Apply specified secondary keys; candidate ID is only the final fallback."""
+        if secondary == "clearance":
+            value = candidate.min_clearance_m
+            secondary_key = (value is None, -value if value is not None else 0.0)
+        elif secondary == "length":
+            secondary_key = (False, candidate.length_m)
+        else:
+            secondary_key = (False, 0.0)
         return (
-            ratio is None,
-            -ratio if ratio is not None else 0.0,
+            *secondary_key,
             len(candidate.candidate.waypoints),
             candidate.waypoint_order,
             candidate.candidate.candidate_id,
