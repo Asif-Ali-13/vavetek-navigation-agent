@@ -1,8 +1,8 @@
-# Vavetek Navigation Agent — Phases 1–3
+# Vavetek Navigation Agent — Phases 1–4
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
-independent route validation. Ranking, LLM integration, and command-line
+independent route validation and selection. LLM integration and command-line
 execution remain outside these phases.
 
 ## Project structure
@@ -10,13 +10,16 @@ execution remain outside these phases.
 - `domain/`: immutable scene, point, bounds, and obstacle models with invariants.
 - `application/interfaces/`: geometry protocol for dependency inversion.
 - `application/interfaces/route_generator.py`: route-generation protocol.
+- `application/interfaces/route_selector.py`: route-selection protocol.
 - `application/interfaces/route_validator.py`: route-validation protocol.
 - `domain/models/route_candidate.py`: immutable candidate waypoints.
+- `domain/models/route_selection_result.py`: immutable ranked selection results.
 - `domain/models/route_validation_result.py`: immutable validation checks and
   metrics.
 - `infrastructure/geometry/`: Euclidean implementation of the protocol.
 - `infrastructure/route_generation/`: deterministic direct, corridor, and
   altitude candidate proposals.
+- `infrastructure/selection/`: deterministic ranking and route distinctness.
 - `infrastructure/validation/`: deterministic route validator using the
   geometry abstraction.
 - `infrastructure/parsers/`: JSON-to-domain scene parser.
@@ -93,9 +96,37 @@ and its rejected-route `failed_checks` values cannot express failed waypoint
 count or start/goal checks. Do not substitute misleading metrics or check
 names; resolve these schema cases in the application/output phase.
 
-Different waypoint sequences are not necessarily geometrically distinct
-routes. Final route selection must enforce the assignment's 1.5 m separation
-rule by sampling both routes in both directions at 0.02 m intervals. The
-generator supplies direct, single-corridor, altitude, and multi-bend variations
-to give that later selector a reasonable choice; it does not rank or select
-routes.
+`GeometricRouteSelector` considers only candidates whose matching validation
+result is valid. It selects the highest-ranked mutually distinct set of up to
+three routes, not merely three different waypoint sequences. It samples each
+segment including endpoints and boundaries, with consecutive sample spacing no
+greater than 0.02 m. A route pair is distinct when at least one sample on
+either route is at least 1.5 m from every sample on the other. Samples are
+reused and indexed in 1.5 m spatial cells; exact distances in neighboring
+cells are checked through `GeometryService`. For S and T samples, a pair check
+is O(S + T + Q) on average, where Q is the number of nearby sample pairs
+examined, and O(S*T) in the worst case.
+
+Selection recomputes unrounded length and minimum clearance through
+`GeometryService`: Phase 3 reports those metrics rounded to three decimals,
+which is not sufficiently precise to apply the 0.001 m primary tie tolerance
+consistently. The validation result still decides validity; the recomputation
+is only for ranking and uses the same geometry abstraction.
+
+Primary metrics are ordered exactly (length ascending for `shortest`, clearance
+descending for `clearance`). To avoid a non-transitive pairwise tolerance
+comparator, tie groups are formed from the best remaining primary value as an
+anchor; following values within 0.001 m of that anchor join the group. Each
+group is then ordered by clearance/length descending, fewer waypoints,
+lexicographic waypoint order, and candidate ID. This is deterministic even
+when tolerance relationships overlap. If clearance is unavailable because the
+scene has no obstacles, clearance preference falls back to shorter length and
+the ratio is unavailable; a zero-length route also has an unavailable ratio
+instead of dividing by zero.
+
+These ranking rules apply to both preferences: shortest length or greatest
+minimum clearance is the primary metric, with values within 0.001 m treated as
+tied. Ties are resolved by clearance/length descending, fewer waypoints, then
+lexicographic waypoint order. The anchored tie-group strategy above applies
+this tolerance deterministically without relying on a non-transitive
+pairwise comparator.
