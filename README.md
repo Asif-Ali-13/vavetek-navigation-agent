@@ -1,19 +1,24 @@
-# Vavetek Navigation Agent — Phases 1 and 2
+# Vavetek Navigation Agent — Phases 1–3
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
-geometry utilities, and deterministic geometric route-candidate generation.
-Candidate routes are proposals only; independent validation and ranking,
-LLM integration, and command-line execution remain outside these phases.
+geometry utilities, deterministic geometric route-candidate generation, and
+independent route validation. Ranking, LLM integration, and command-line
+execution remain outside these phases.
 
 ## Project structure
 
 - `domain/`: immutable scene, point, bounds, and obstacle models with invariants.
 - `application/interfaces/`: geometry protocol for dependency inversion.
 - `application/interfaces/route_generator.py`: route-generation protocol.
+- `application/interfaces/route_validator.py`: route-validation protocol.
 - `domain/models/route_candidate.py`: immutable candidate waypoints.
+- `domain/models/route_validation_result.py`: immutable validation checks and
+  metrics.
 - `infrastructure/geometry/`: Euclidean implementation of the protocol.
 - `infrastructure/route_generation/`: deterministic direct, corridor, and
   altitude candidate proposals.
+- `infrastructure/validation/`: deterministic route validator using the
+  geometry abstraction.
 - `infrastructure/parsers/`: JSON-to-domain scene parser.
 - `datasets/`: the three supplied public scene inputs.
 - `tests/unit/`: focused model, parser, and geometry tests.
@@ -68,7 +73,25 @@ the generator returns a batch, the application handles the candidates in that
 batch within the same validation cycle. The attempt counter increments once
 for the call-and-cycle pair, not once per candidate. A later route-generator
 call starts the next attempt, and the application stops after 12 pairs. The
-generator itself does not implement validation or enforce this limit.
+route generator does not enforce attempt accounting; the application layer is
+responsible for this limit.
+
+`GeometricRouteValidator` checks the waypoint count, endpoints, bounds,
+altitude, obstacle clearance, and route distance. Bounds and altitude are
+checked at each waypoint; the straight segment between compliant endpoints
+remains in the convex scene bounds and below the altitude cap. Obstacle
+clearance uses the exact segment-to-AABB geometry service, with a 1e-6 m
+tolerance; the maximum-distance check uses the same tolerance. Length and
+minimum clearance are rounded to three decimal places in the validation result.
+For a scene with no obstacles, the clearance check passes vacuously and
+`min_clearance_m` is `null` in the domain result because the minimum over an
+empty obstacle set is undefined.
+
+The current result schema needs review before serialization of all Phase 3
+results: it requires numeric `min_clearance_m` even when there are no obstacles,
+and its rejected-route `failed_checks` values cannot express failed waypoint
+count or start/goal checks. Do not substitute misleading metrics or check
+names; resolve these schema cases in the application/output phase.
 
 Different waypoint sequences are not necessarily geometrically distinct
 routes. Final route selection must enforce the assignment's 1.5 m separation
