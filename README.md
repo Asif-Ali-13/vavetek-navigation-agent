@@ -1,4 +1,4 @@
-# Vavetek Navigation Agent — Phases 1–4
+# Vavetek Navigation Agent — Phases 1–5A
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
@@ -12,6 +12,8 @@ execution remain outside these phases.
 - `application/interfaces/route_generator.py`: route-generation protocol.
 - `application/interfaces/route_selector.py`: route-selection protocol.
 - `application/interfaces/route_validator.py`: route-validation protocol.
+- `application/route_planning_service.py`: one-call batch generation and
+  validation orchestration with an immutable, ID-matched result.
 - `domain/models/route_candidate.py`: immutable candidate waypoints.
 - `domain/models/route_selection_result.py`: immutable ranked selection results.
 - `domain/models/route_validation_result.py`: immutable validation checks and
@@ -78,6 +80,13 @@ for the call-and-cycle pair, not once per candidate. A later route-generator
 call starts the next attempt, and the application stops after 12 pairs. The
 route generator does not enforce attempt accounting; the application layer is
 responsible for this limit.
+
+`RoutePlanningService` coordinates one such call-and-cycle pair: it passes the
+scene, one-based attempt number, and prior candidates to the injected
+`RouteGenerator` once, then validates every returned candidate with the
+injected `RouteValidator`. The immutable batch result keeps candidates and
+validation results in matching order and verifies their IDs; it does not rank
+or select routes.
 
 `GeometricRouteValidator` checks the waypoint count, endpoints, bounds,
 altitude, obstacle clearance, and route distance. Bounds and altitude are
