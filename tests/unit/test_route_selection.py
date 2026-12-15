@@ -100,13 +100,11 @@ def _rankable(
         candidate_id,
         *(waypoints or (Point(1, 5, 2), Point(9, 5, 2))),
     )
-    ratio = clearance / length if clearance is not None and length > 0 else None
     return _RankableCandidate(
         route,
         _validation(route),
         length,
         clearance,
-        ratio,
     )
 
 
@@ -307,10 +305,10 @@ def test_clearance_preference_orders_by_minimum_obstacle_clearance() -> None:
     assert result.selected_routes[0].candidate.candidate_id == "far"
 
 
-def test_primary_values_within_tolerance_use_clearance_per_length_ratio() -> None:
+def test_shortest_tie_uses_greater_absolute_clearance() -> None:
     routes = (
-        _rankable("slightly-longer", 10.0009, 2.0001),
-        _rankable("slightly-shorter", 10.0, 1.9999),
+        _rankable("slightly-longer", 10.0009, 2.1),
+        _rankable("slightly-shorter", 10.0, 2.0),
     )
 
     ranked = GeometricRouteSelector._rank_candidates(routes, "shortest")
@@ -318,10 +316,24 @@ def test_primary_values_within_tolerance_use_clearance_per_length_ratio() -> Non
     assert ranked[0].candidate.candidate_id == "slightly-longer"
 
 
-def test_primary_values_beyond_tolerance_keep_primary_order() -> None:
+def test_exactly_one_millimetre_primary_difference_is_a_tie() -> None:
+    routes = (
+        _rankable("at-boundary-longer", 10.001, 3.0),
+        _rankable("shorter", 10.0, 2.0),
+    )
+
+    ranked = GeometricRouteSelector._rank_candidates(routes, "shortest")
+
+    assert tuple(route.candidate.candidate_id for route in ranked) == (
+        "at-boundary-longer",
+        "shorter",
+    )
+
+
+def test_primary_values_just_beyond_tolerance_keep_primary_order() -> None:
     routes = (
         _rankable("short", 10.0, 1.0),
-        _rankable("longer-high-ratio", 10.0011, 100.0),
+        _rankable("longer-more-clearance", 10.0010001, 100.0),
     )
 
     ranked = GeometricRouteSelector._rank_candidates(routes, "shortest")
@@ -329,11 +341,11 @@ def test_primary_values_beyond_tolerance_keep_primary_order() -> None:
     assert ranked[0].candidate.candidate_id == "short"
 
 
-def test_primary_tie_groups_use_best_remaining_value_as_anchor() -> None:
+def test_overlapping_near_ties_use_non_overlapping_anchor_groups() -> None:
     routes = (
-        _rankable("anchor", 1.0, 0.01),
-        _rankable("near-anchor", 1.0009, 0.20018),
-        _rankable("next-group", 1.0018, 0.60054),
+        _rankable("anchor", 1.0, 1.0),
+        _rankable("near-anchor", 1.0009, 2.0),
+        _rankable("next-group", 1.0018, 100.0),
     )
 
     ranked = GeometricRouteSelector._rank_candidates(routes, "shortest")
@@ -345,18 +357,18 @@ def test_primary_tie_groups_use_best_remaining_value_as_anchor() -> None:
     )
 
 
-def test_clearance_primary_ties_use_ratio_then_waypoint_count() -> None:
+def test_clearance_primary_tie_uses_shorter_length() -> None:
     routes = (
-        _rankable("longer-high-ratio", 10.0009, 2.0001),
-        _rankable("shorter-lower-ratio", 10.0, 1.9999),
+        _rankable("longer", 10.0009, 5.0),
+        _rankable("shorter", 10.0, 5.0009),
     )
 
     ranked = GeometricRouteSelector._rank_candidates(routes, "clearance")
 
-    assert ranked[0].candidate.candidate_id == "longer-high-ratio"
+    assert ranked[0].candidate.candidate_id == "shorter"
 
 
-def test_fewer_waypoints_break_equal_metric_and_ratio_ties() -> None:
+def test_fewer_waypoints_break_equal_metric_ties() -> None:
     short_route = (Point(1, 5, 2), Point(9, 5, 2))
     long_route = (Point(1, 5, 2), Point(5, 5, 2), Point(9, 5, 2))
     routes = (
@@ -384,22 +396,45 @@ def test_lexicographic_waypoint_order_is_final_tie_breaker() -> None:
     assert ranked[0].candidate.candidate_id == "z-id"
 
 
-def test_clearance_preference_falls_back_to_length_without_obstacles() -> None:
-    routes = (
-        _rankable("long", 12.0, None),
-        _rankable("short", 10.0, None),
+def test_no_obstacle_clearance_ranks_by_length_without_inventing_clearance() -> None:
+    scene = _scene("clearance")
+    short = _candidate("short", scene.start, scene.goal)
+    long = _candidate(
+        "long",
+        scene.start,
+        Point(scene.start.x, 8, scene.start.z),
+        Point(scene.goal.x, 8, scene.goal.z),
+        scene.goal,
     )
 
-    ranked = GeometricRouteSelector._rank_candidates(routes, "clearance")
+    result = GeometricRouteSelector(EuclideanGeometry()).select(
+        scene,
+        (long, short),
+        (_validation(long), _validation(short)),
+    )
 
-    assert ranked[0].candidate.candidate_id == "short"
-    assert all(route.clearance_per_metre is None for route in ranked)
+    assert result.selected_routes[0].candidate.candidate_id == "short"
+    assert all(
+        route.validation.min_clearance_m is None
+        for route in result.selected_routes
+    )
 
 
-def test_zero_length_candidate_does_not_divide_by_zero() -> None:
-    route = _rankable("zero", 0.0, 1.0)
+def test_candidate_id_is_final_fallback_when_all_ranking_criteria_match() -> None:
+    route_points = (Point(1, 5, 2), Point(9, 5, 2))
+    routes = (
+        _rankable("z-id", 10.0, 2.0, route_points),
+        _rankable("a-id", 10.0, 2.0, route_points),
+    )
 
-    assert route.clearance_per_metre is None
+    expected_ids = ("a-id", "z-id")
+    for permutation in permutations(routes):
+        ranked = GeometricRouteSelector._rank_candidates(
+            permutation, "shortest"
+        )
+        assert tuple(
+            route.candidate.candidate_id for route in ranked
+        ) == expected_ids
 
 
 def test_repeated_selection_is_deterministic_for_permuted_inputs() -> None:
