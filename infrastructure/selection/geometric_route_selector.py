@@ -269,17 +269,13 @@ class GeometricRouteSelector:
         """Apply specified secondary keys; candidate ID is only the final fallback."""
         if secondary == "clearance":
             value = candidate.min_clearance_m
-            secondary_missing = value is None
-            secondary_value = -value if value is not None else 0.0
+            secondary_key = (value is None, -value if value is not None else 0.0)
         elif secondary == "length":
-            secondary_missing = False
-            secondary_value = candidate.length_m
+            secondary_key = (False, candidate.length_m)
         else:
-            secondary_missing = False
-            secondary_value = 0.0
+            secondary_key = (False, 0.0)
         return (
-            secondary_missing,
-            secondary_value,
+            *secondary_key,
             len(candidate.candidate.waypoints),
             candidate.waypoint_order,
             candidate.candidate.candidate_id,
