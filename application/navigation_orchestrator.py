@@ -22,6 +22,7 @@ class NavigationResult:
     validation_results: tuple[RouteValidationResult, ...]
     selection_result: RouteSelectionResult
     attempt_count: int
+    first_empty_batch_attempt: int | None = None
 
     def __post_init__(self) -> None:
         """Keep accumulated evidence immutable and internally associated."""
@@ -69,6 +70,14 @@ class NavigationResult:
             raise DomainValidationError(
                 "attempt_count must be between one and the planning-attempt limit."
             )
+        if self.first_empty_batch_attempt is not None and (
+            isinstance(self.first_empty_batch_attempt, bool)
+            or not isinstance(self.first_empty_batch_attempt, int)
+            or not 1 <= self.first_empty_batch_attempt <= self.attempt_count
+        ):
+            raise DomainValidationError(
+                "first_empty_batch_attempt must identify an actual planning attempt."
+            )
 
 
 class NavigationOrchestrator:
@@ -88,14 +97,16 @@ class NavigationOrchestrator:
         self._route_selector = route_selector
 
     def plan_routes(self, scene: Scene) -> NavigationResult:
-        """Accumulate batches until exhausted or capped, then select routes."""
+        """Accumulate up to the attempt cap, retaining early empty-batch evidence."""
         if not isinstance(scene, Scene):
             raise DomainValidationError("Navigation planning requires a Scene.")
 
         candidates: list[RouteCandidate] = []
         validation_results: list[RouteValidationResult] = []
         attempt_count = 0
+        first_empty_batch_attempt: int | None = None
 
+        # Empty proposals do not prove infeasibility; each service call is an attempt.
         for attempt_number in range(1, _MAX_PLANNING_ATTEMPTS + 1):
             batch = self._route_planning_service.generate_and_validate_batch(
                 scene, attempt_number, tuple(candidates)
@@ -107,8 +118,8 @@ class NavigationOrchestrator:
                 )
             candidates.extend(batch.candidates)
             validation_results.extend(batch.validation_results)
-            if not batch.candidates:
-                break
+            if not batch.candidates and first_empty_batch_attempt is None:
+                first_empty_batch_attempt = attempt_number
 
         immutable_candidates = tuple(candidates)
         immutable_results = tuple(validation_results)
@@ -120,4 +131,5 @@ class NavigationOrchestrator:
             immutable_results,
             selection_result,
             attempt_count,
+            first_empty_batch_attempt,
         )
