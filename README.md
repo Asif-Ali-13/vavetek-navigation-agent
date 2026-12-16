@@ -1,12 +1,13 @@
-# Vavetek Navigation Agent — Phase 6A Contracts and Planning
+# Vavetek Navigation Agent — Phase 6B Provider Connectivity
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
 independent route validation and selection. Phase 5C adds immutable final-result
 models, result construction, JSON serialization, and validation against the
 assignment schema. Phase 6A adds provider-neutral LLM/tool contracts and an
-incremental planning API; it does not add an LLM provider, agent loop, network
-calls, or command-line execution.
+incremental planning API. Phase 6B adds configurable OpenAI-compatible and
+native Ollama provider clients. The complete agent/tool execution loop and
+command-line execution remain outside the current phases.
 
 ## Project structure
 
@@ -22,6 +23,8 @@ calls, or command-line execution.
 - `application/incremental_planning.py`: immutable planning snapshots and
   session-owned attempt accounting.
 - `application/planning_limits.py`: shared planning and failed-tool retry limits.
+- `infrastructure/llm/`: validated provider configuration, strict contract
+  conversion, and OpenAI-compatible/Ollama HTTP adapters.
 - `application/route_planning_service.py`: one-call batch generation and
   validation orchestration with an immutable, ID-matched result.
 - `application/navigation_orchestrator.py`: bounded planning attempts and
@@ -60,6 +63,48 @@ python -m pytest tests/unit -v
 On macOS, `python` may not be available until the virtual environment is
 activated. From the project directory, you can also run the tests directly
 without activation with `./.venv/bin/python -m pytest tests/unit -v`.
+
+## LLM provider configuration
+
+Provider settings are read centrally from environment variables or a local
+`.env` file. Copy `.env.example` to `.env`, then fill in the values for the
+provider selected by `LLM_PROVIDER`. The `.env` file is ignored by Git; never
+put real credentials in `.env.example` or commit them.
+
+```dotenv
+LLM_PROVIDER=openai
+LLM_TIMEOUT_SECONDS=30
+OPENAI_API_KEY=replace-with-your-api-key
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=replace-with-your-model
+
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=replace-with-your-local-model
+```
+
+For an OpenAI-compatible service, set `LLM_PROVIDER=openai` and provide its API
+key, API base URL (for example `https://api.example.com/v1`), and model name.
+The client sends requests to `/chat/completions` below that base URL.
+
+For local Ollama, set `LLM_PROVIDER=ollama`, ensure the Ollama server is running,
+and set `OLLAMA_MODEL` to an installed model. `OLLAMA_BASE_URL` defaults to
+`http://localhost:11434`; the native `/api/chat` interface is used, including
+its documented [tool-definition and tool-call format](https://docs.ollama.com/api/chat).
+Ollama's documented tool-call objects do not include call IDs; the adapter
+assigns local IDs when needed and sends tool-result messages in conversation
+order.
+
+The provider clients use synchronous HTTP with a configurable timeout. Creating
+or importing a provider client does not make a network request; a request is
+made only when `LLMClient.complete()` is called. Unit tests use mocked HTTP
+transports and run without credentials, an Ollama server, or external network
+access.
+Run the suite with `python -m pytest tests/unit -v`; no provider credentials
+are needed.
+
+Phase 6B provides provider connectivity and contract conversion only. It does
+not implement the agent loop, tool execution orchestration, request
+interpretation workflow, session persistence, or CLI.
 
 The segment-to-AABB operation partitions the segment parameter interval at
 every crossing of an AABB face. Within each interval, the set of coordinates
