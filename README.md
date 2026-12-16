@@ -1,4 +1,4 @@
-# Vavetek Navigation Agent — Phase 6C Agent Workflow
+# Vavetek Navigation Agent — Phase 7 CLI Integration
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
@@ -7,9 +7,9 @@ models, result construction, JSON serialization, and validation against the
 assignment schema. Phase 6A adds provider-neutral LLM/tool contracts and an
 incremental planning API. Phase 6B adds configurable OpenAI-compatible and
 native Ollama provider clients. Phase 6C connects them through a bounded
-application-level agent loop and allow-listed deterministic tools. The command
-line, file-writing entry point, persistent sessions, and event-log output remain
-outside this phase.
+application-level agent loop and allow-listed deterministic tools. Phase 7 adds
+a command-line entry point, safe versioned session persistence, atomic result
+and session writes, and structured JSONL event logging.
 
 ## Project structure
 
@@ -23,6 +23,8 @@ outside this phase.
 - `application/navigation_agent.py`: bounded LLM conversation and tool-call loop.
 - `application/navigation_tool_executor.py`: request interpretation,
   incremental-planning, inspection, and deterministic finish tools.
+- `run.py`: CLI composition root for providers, navigation services, session
+  state, result serialization, and output files.
 - `application/llm_contracts.py`: immutable messages, tool contracts, request
   interpretation, and constraint-update models.
 - `application/incremental_planning.py`: immutable planning snapshots and
@@ -52,8 +54,14 @@ outside this phase.
 - `infrastructure/parsers/`: JSON-to-domain scene parser.
 - `infrastructure/serialization/`: assignment JSON serializer and supplied
   JSON Schema validator.
+- `infrastructure/session_store.py`: validated versioned effective-constraint
+  state; it does not persist prompts, route candidates, or provider secrets.
+- `infrastructure/storage/atomic_file.py`: same-directory atomic text writes.
+- `infrastructure/telemetry/jsonl_event_logger.py`: append-only structured
+  operational events without raw prompts or provider responses.
 - `datasets/`: the three supplied public scene inputs.
-- `tests/unit/`: focused model, parser, and geometry tests.
+- `tests/unit/` and `tests/integration/`: focused unit coverage and offline
+  CLI/session/logging integration tests.
 
 ## Setup and tests
 
@@ -106,7 +114,7 @@ or importing a provider client does not make a network request; a request is
 made only when `LLMClient.complete()` is called. Unit tests use mocked HTTP
 transports and run without credentials, an Ollama server, or external network
 access.
-Run the suite with `python -m pytest tests/unit -v`; no provider credentials
+Run unit tests with `python -m pytest tests/unit -v`; no provider credentials
 are needed.
 
 Phase 6B provides provider connectivity and contract conversion only. It does
@@ -169,9 +177,56 @@ the existing result contract; otherwise it returns a controlled error.
 Run the existing offline unit suite with
 `./.venv/bin/python -m pytest tests/unit -q`. Provider tests use mocked HTTP
 transports; agent tests use scripted LLM clients and deterministic test doubles,
-so no credentials, Ollama server, or external network are needed. The original
-assignment's `run.py` interface, persistent `--session` handling, and
-`logs/` event files remain subsequent integration work.
+so no credentials, Ollama server, or external network are needed.
+
+## Phase 7 command line, sessions, and event logs
+
+The CLI accepts a scene file, a natural-language request, and a result path.
+It uses the configured LLM provider described above:
+
+```bash
+./.venv/bin/python run.py \
+  --scene datasets/case_a.json \
+  --request "Find three routes with at least 0.75 m clearance." \
+  --out output/case_a-result.json \
+  --session sessions/case_a.json \
+  --log logs/events.jsonl
+```
+
+`--session` is optional. When provided, its versioned JSON file preserves only
+validated effective constraints and safe request metadata for the matching
+scene. It does not store raw requests, conversation history, candidates,
+routes, or credentials. Scene identity and fixed geometry are checked before
+state is reused; malformed, unsupported, or mismatched session files are
+rejected rather than silently reset. Session state is atomically replaced only
+after a completed non-error result has been serialized and written.
+
+`--log` defaults to `logs/events.jsonl`. Each line is a strict JSON event with
+a UTC timestamp and request correlation ID. Events record operational
+milestones, attempt numbers, counts, validation outcomes, and result status;
+they do not record request text, assistant responses, tool arguments, or
+provider credentials. Logging I/O failures produce a warning and disable
+further log writes without changing a navigation result. Output, scene,
+session, and log paths are checked to prevent one file from overwriting another.
+
+The CLI writes valid result JSON atomically. It returns zero for completed
+non-error statuses (`ok`, `partial`, `infeasible`, or `not_found`) and nonzero
+for execution or error results. A truthful error result is written when the
+result contract can represent the failure; failures before a result can be
+built are reported on standard error.
+
+Case references such as “case B” resolve to `case_b.json` beside the selected
+scene file. The reference catalog supplies only supported constraint values;
+the active scene's start, goal, and bounds remain unchanged.
+
+Run all offline tests, including the CLI/session/logging integration tests, with:
+
+```bash
+./.venv/bin/python -m pytest -q
+```
+
+Tests use scripted LLM clients and deterministic test doubles. They require no
+provider credentials, running Ollama server, or external network access.
 
 The segment-to-AABB operation partitions the segment parameter interval at
 every crossing of an AABB face. Within each interval, the set of coordinates
@@ -244,10 +299,8 @@ empty obstacle set is undefined.
 `NavigationResult`, and explicit shortfall or error evidence. It does not rerun
 generation, validation, or selection. It returns an immutable
 `FinalNavigationResult`; the `ResultSerializer` maps that model to JSON and
-validates it with the supplied schema. The caller supplies the schema path,
-which in this workspace is
-`../Vavetek_Assignment/schema/result.schema.json`. Serialization returns JSON
-text and does not write files.
+validates it with the supplied schema. Serialization returns JSON text; the
+Phase 7 CLI writes it atomically using the schema at `schema/result.schema.json`.
 
 Statuses are evidence-gated: three selected routes produce `ok`; one or two
 produce `partial` with a supplied proof or the 12-attempt budget shortfall;
@@ -273,10 +326,8 @@ failed-check list is supported by the schema and whose waypoint count is within
 the schema range. Other rejected candidates are omitted, not relabeled or
 partially reported.
 
-The supplied schema is outside this application repository, so a deployed
-caller must provide that schema (unchanged) to `ResultSchemaValidator`. The
-current phase still does not provide the assignment's CLI/file-writing entry
-point.
+The CLI uses the supplied schema unchanged. Other callers can provide the
+schema path to `ResultSchemaValidator`.
 
 `GeometricRouteSelector` considers only candidates whose matching validation
 result is valid. It selects the highest-ranked mutually distinct set of up to

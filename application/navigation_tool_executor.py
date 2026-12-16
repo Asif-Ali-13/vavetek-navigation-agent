@@ -4,11 +4,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from numbers import Real
 from typing import cast
+import uuid
 
 from application.incremental_planning import (
     IncrementalPlanningSession,
     PlanningLimitReached,
 )
+from application.interfaces.event_sink import EventSink
 from application.interfaces.tool_executor import ToolExecutor
 from application.llm_contracts import (
     ConstraintUpdate,
@@ -145,6 +147,9 @@ class NavigationToolExecutor(ToolExecutor):
         navigation_orchestrator: NavigationOrchestrator,
         request_context: RequestContext,
         result_builder: ResultBuilder | None = None,
+        *,
+        event_sink: EventSink | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         if not isinstance(scene, Scene):
             raise DomainValidationError("A validated Scene is required.")
@@ -152,10 +157,18 @@ class NavigationToolExecutor(ToolExecutor):
             raise DomainValidationError("A NavigationOrchestrator is required.")
         if not isinstance(request_context, RequestContext):
             raise DomainValidationError("A RequestContext is required.")
+        if correlation_id is not None and (
+            not isinstance(correlation_id, str) or not correlation_id.strip()
+        ):
+            raise DomainValidationError("correlation_id must be a non-empty string.")
         self._base_scene = scene
         self._scene = scene
         self._navigation_orchestrator = navigation_orchestrator
         self._request_context = request_context
+        self._event_sink = event_sink
+        self._correlation_id = (
+            correlation_id if correlation_id is not None else uuid.uuid4().hex
+        )
         self._result_builder = (
             result_builder if result_builder is not None else ResultBuilder()
         )
@@ -163,11 +176,17 @@ class NavigationToolExecutor(ToolExecutor):
         self._planning_session: IncrementalPlanningSession | None = None
         self._final_result: FinalNavigationResult | None = None
         self._finish_attempted = False
+        self._budget_exhaustion_logged = False
 
     @property
     def interpretation(self) -> RequestInterpretation | None:
         """Return the validated request interpretation, if one was accepted."""
         return self._interpretation
+
+    @property
+    def effective_scene(self) -> Scene:
+        """Return the validated scene after any accepted constraint update."""
+        return self._scene
 
     @property
     def final_result(self) -> FinalNavigationResult | None:
@@ -192,21 +211,35 @@ class NavigationToolExecutor(ToolExecutor):
         """Dispatch a single tool call and return a correlated structured result."""
         if not isinstance(call, ToolCall):
             raise DomainValidationError("ToolExecutor requires a ToolCall.")
+        self._emit(
+            "tool_invocation",
+            tool_name=self._safe_tool_name(call.name),
+        )
         if self._final_result is not None:
-            return self._error(
+            result = self._error(
                 call.call_id,
                 "workflow_finished",
                 "The navigation workflow has already finished.",
             )
-        if call.name == _INTERPRET_REQUEST:
-            return self._interpret_request(call)
-        if call.name == _REQUEST_NEXT_BATCH:
-            return self._request_next_batch(call)
-        if call.name == _INSPECT_PLANNING:
-            return self._inspect_planning(call)
-        if call.name == _FINISH_PLANNING:
-            return self._finish_planning(call)
-        return self._error(call.call_id, "unknown_tool", "The requested tool is unknown.")
+        elif call.name == _INTERPRET_REQUEST:
+            result = self._interpret_request(call)
+        elif call.name == _REQUEST_NEXT_BATCH:
+            result = self._request_next_batch(call)
+        elif call.name == _INSPECT_PLANNING:
+            result = self._inspect_planning(call)
+        elif call.name == _FINISH_PLANNING:
+            result = self._finish_planning(call)
+        else:
+            result = self._error(
+                call.call_id, "unknown_tool", "The requested tool is unknown."
+            )
+        self._emit(
+            "tool_result",
+            tool_name=self._safe_tool_name(call.name),
+            success=not result.is_error,
+            details={"error_code": self._tool_error_code(result)},
+        )
+        return result
 
     def finalize(self) -> FinalNavigationResult:
         """Finish once and build a truthful result from deterministic evidence."""
@@ -252,6 +285,14 @@ class NavigationToolExecutor(ToolExecutor):
                 "the assignment output contract.",
                 navigation_result.attempt_count,
             )
+        self._emit(
+            "final_selection_completed",
+            success=self._final_result.status is not ResultStatus.ERROR,
+            details={
+                "status": self._final_result.status.value,
+                "selected_route_count": len(self._final_result.routes),
+            },
+        )
         return self._final_result
 
     def fail(
@@ -316,6 +357,19 @@ class NavigationToolExecutor(ToolExecutor):
         self._request_context = replace(
             self._request_context, preference=scene.preference
         )
+        changed_fields = [
+            field
+            for field in ("max_altitude", "max_distance", "clearance", "preference", "obstacles")
+            if getattr(self._base_scene, field) != getattr(scene, field)
+        ]
+        self._emit(
+            "interpretation_completed",
+            success=True,
+            details={
+                "requested_route_count": interpretation.requested_route_count,
+                "constraint_fields_changed": changed_fields,
+            },
+        )
         return self._success(
             call.call_id,
             {
@@ -342,15 +396,33 @@ class NavigationToolExecutor(ToolExecutor):
                 "request_not_interpreted",
                 "Interpret the navigation request before planning.",
             )
+        if self.planning_budget_exhausted:
+            self._emit_budget_exhausted()
+            return self._error(
+                call.call_id,
+                "planning_budget_exhausted",
+                f"The {MAX_PLANNING_ATTEMPTS}-attempt planning budget is exhausted.",
+            )
+        attempt_number = self.attempts_used + 1
+        self._emit(
+            "planning_attempt_started",
+            attempt_number=attempt_number,
+        )
         try:
             batch = self._planning_session.request_next_batch()
         except PlanningLimitReached:
+            self._emit_budget_exhausted()
             return self._error(
                 call.call_id,
                 "planning_budget_exhausted",
                 f"The {MAX_PLANNING_ATTEMPTS}-attempt planning budget is exhausted.",
             )
         except DomainValidationError:
+            self._emit(
+                "planning_attempt_failed",
+                attempt_number=attempt_number,
+                success=False,
+            )
             return self._error(
                 call.call_id,
                 "planning_failed",
@@ -369,6 +441,33 @@ class NavigationToolExecutor(ToolExecutor):
             for validation in batch.validation_results
             if not validation.is_valid
         ]
+        self._emit(
+            "planning_attempt_completed",
+            attempt_number=batch.attempt_number,
+            success=True,
+            details={
+                "candidate_count": len(batch.candidates),
+                "valid_candidate_count": valid_count,
+                "invalid_candidate_count": len(batch.candidates) - valid_count,
+                "empty_batch": not batch.candidates,
+            },
+        )
+        for validation in batch.validation_results:
+            self._emit(
+                "candidate_validation",
+                attempt_number=batch.attempt_number,
+                success=validation.is_valid,
+                details={
+                    "candidate_id": validation.candidate_id,
+                    "failed_checks": [
+                        check.name
+                        for check in validation.checks
+                        if not check.passed
+                    ],
+                },
+            )
+        if snapshot.remaining_attempts == 0:
+            self._emit_budget_exhausted()
         return self._success(
             call.call_id,
             {
@@ -570,6 +669,48 @@ class NavigationToolExecutor(ToolExecutor):
             error=ResultError(code, message),
             attempts_used=attempts,
         )
+
+    def _emit(
+        self,
+        event: str,
+        *,
+        attempt_number: int | None = None,
+        tool_name: str | None = None,
+        success: bool | None = None,
+        details: Mapping[str, object] | None = None,
+    ) -> None:
+        if self._event_sink is not None:
+            self._event_sink.emit(
+                event,
+                correlation_id=self._correlation_id,
+                scene_id=self._scene.id,
+                attempt_number=attempt_number,
+                tool_name=tool_name,
+                success=success,
+                details=details,
+            )
+
+    def _emit_budget_exhausted(self) -> None:
+        if self._budget_exhaustion_logged:
+            return
+        self._budget_exhaustion_logged = True
+        self._emit("planning_budget_exhausted", success=True)
+
+    @staticmethod
+    def _safe_tool_name(name: str) -> str:
+        if any(tool.name == name for tool in NAVIGATION_TOOLS):
+            return name
+        return "unknown"
+
+    @staticmethod
+    def _tool_error_code(result: ToolResult) -> str | None:
+        if not result.is_error or not isinstance(result.content, Mapping):
+            return None
+        error = result.content.get("error")
+        if not isinstance(error, Mapping):
+            return None
+        code = error.get("code")
+        return code if isinstance(code, str) else None
 
     @staticmethod
     def _success(call_id: str, data: Mapping[str, object]) -> ToolResult:
