@@ -1,11 +1,12 @@
-# Vavetek Navigation Agent — Phases 1–5C Output Layer
+# Vavetek Navigation Agent — Phase 6A Contracts and Planning
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
 independent route validation and selection. Phase 5C adds immutable final-result
 models, result construction, JSON serialization, and validation against the
-assignment schema. LLM integration and command-line execution remain outside
-these phases.
+assignment schema. Phase 6A adds provider-neutral LLM/tool contracts and an
+incremental planning API; it does not add an LLM provider, agent loop, network
+calls, or command-line execution.
 
 ## Project structure
 
@@ -14,6 +15,13 @@ these phases.
 - `application/interfaces/route_generator.py`: route-generation protocol.
 - `application/interfaces/route_selector.py`: route-selection protocol.
 - `application/interfaces/route_validator.py`: route-validation protocol.
+- `application/interfaces/llm_client.py`: provider-neutral LLM completion protocol.
+- `application/interfaces/tool_executor.py`: allow-listed tool execution protocol.
+- `application/llm_contracts.py`: immutable messages, tool contracts, request
+  interpretation, and constraint-update models.
+- `application/incremental_planning.py`: immutable planning snapshots and
+  session-owned attempt accounting.
+- `application/planning_limits.py`: shared planning and failed-tool retry limits.
 - `application/route_planning_service.py`: one-call batch generation and
   validation orchestration with an immutable, ID-matched result.
 - `application/navigation_orchestrator.py`: bounded planning attempts and
@@ -92,13 +100,20 @@ route generator does not enforce attempt accounting; the application layer is
 responsible for this limit.
 
 `RoutePlanningService` coordinates one generator call and validation cycle.
-`NavigationOrchestrator` invokes it for up to 12 attempts, passing all prior
-candidates each time. It records the first empty batch but continues making
-actual service calls to the 12-attempt limit. This permits `not_found` and
-budget-exhausted shortfalls to report 12 only after 12 calls; the first empty
-batch remains separately available as evidence. The deterministic generator
-may return further empty batches once its bounded proposal pool is exhausted.
-Neither an empty batch nor exhaustion of that pool proves scene infeasibility.
+`IncrementalPlanningSession` owns the planning-attempt count and commits a batch
+only after generation and validation both complete. A completed empty batch
+counts as an attempt, but is not evidence of infeasibility. The session returns
+immutable snapshots so an external agent can inspect accumulated results before
+requesting another batch or finishing with deterministic selection. There are
+at most 12 completed attempts per session; the 13th batch request is rejected.
+`NavigationOrchestrator.plan_routes()` remains a compatibility wrapper that
+continues to request batches through the full 12-attempt limit before selection.
+
+Failed tool-call retries are a separate policy limit of three retries; Phase 6A
+defines the shared limit but does not implement retry execution. A failed
+generator-plus-validation operation does not commit candidates, validations, or
+a planning attempt. Neither an empty batch nor exhaustion of the deterministic
+generator's bounded proposal pool proves scene infeasibility.
 
 `GeometricRouteValidator` checks the waypoint count, endpoints, bounds,
 altitude, obstacle clearance, and route distance. Bounds and altitude are

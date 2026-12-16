@@ -3,15 +3,15 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from application.incremental_planning import IncrementalPlanningSession
 from application.interfaces.route_selector import RouteSelector
+from application.planning_limits import MAX_PLANNING_ATTEMPTS
 from application.route_planning_service import RoutePlanningService
 from domain.exceptions import DomainValidationError
 from domain.models.route_candidate import RouteCandidate
 from domain.models.route_selection_result import RouteSelectionResult
 from domain.models.route_validation_result import RouteValidationResult
 from domain.models.scene import Scene
-
-_MAX_PLANNING_ATTEMPTS = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +65,7 @@ class NavigationResult:
         if (
             isinstance(self.attempt_count, bool)
             or not isinstance(self.attempt_count, int)
-            or not 1 <= self.attempt_count <= _MAX_PLANNING_ATTEMPTS
+            or not 1 <= self.attempt_count <= MAX_PLANNING_ATTEMPTS
         ):
             raise DomainValidationError(
                 "attempt_count must be between one and the planning-attempt limit."
@@ -98,38 +98,13 @@ class NavigationOrchestrator:
 
     def plan_routes(self, scene: Scene) -> NavigationResult:
         """Accumulate up to the attempt cap, retaining early empty-batch evidence."""
-        if not isinstance(scene, Scene):
-            raise DomainValidationError("Navigation planning requires a Scene.")
+        session = self.start_planning(scene)
+        for _ in range(MAX_PLANNING_ATTEMPTS):
+            session.request_next_batch()
+        return session.finish()
 
-        candidates: list[RouteCandidate] = []
-        validation_results: list[RouteValidationResult] = []
-        attempt_count = 0
-        first_empty_batch_attempt: int | None = None
-
-        # Empty proposals do not prove infeasibility; each service call is an attempt.
-        for attempt_number in range(1, _MAX_PLANNING_ATTEMPTS + 1):
-            batch = self._route_planning_service.generate_and_validate_batch(
-                scene, attempt_number, tuple(candidates)
-            )
-            attempt_count += 1
-            if batch.attempt_number != attempt_number:
-                raise DomainValidationError(
-                    "RoutePlanningService returned a mismatched attempt number."
-                )
-            candidates.extend(batch.candidates)
-            validation_results.extend(batch.validation_results)
-            if not batch.candidates and first_empty_batch_attempt is None:
-                first_empty_batch_attempt = attempt_number
-
-        immutable_candidates = tuple(candidates)
-        immutable_results = tuple(validation_results)
-        selection_result = self._route_selector.select(
-            scene, immutable_candidates, immutable_results
-        )
-        return NavigationResult(
-            immutable_candidates,
-            immutable_results,
-            selection_result,
-            attempt_count,
-            first_empty_batch_attempt,
+    def start_planning(self, scene: Scene) -> IncrementalPlanningSession:
+        """Create an incremental session using this orchestrator's dependencies."""
+        return IncrementalPlanningSession(
+            scene, self._route_planning_service, self._route_selector
         )
