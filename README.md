@@ -1,4 +1,4 @@
-# Vavetek Navigation Agent — Phase 6B Provider Connectivity
+# Vavetek Navigation Agent — Phase 6C Agent Workflow
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
@@ -6,8 +6,10 @@ independent route validation and selection. Phase 5C adds immutable final-result
 models, result construction, JSON serialization, and validation against the
 assignment schema. Phase 6A adds provider-neutral LLM/tool contracts and an
 incremental planning API. Phase 6B adds configurable OpenAI-compatible and
-native Ollama provider clients. The complete agent/tool execution loop and
-command-line execution remain outside the current phases.
+native Ollama provider clients. Phase 6C connects them through a bounded
+application-level agent loop and allow-listed deterministic tools. The command
+line, file-writing entry point, persistent sessions, and event-log output remain
+outside this phase.
 
 ## Project structure
 
@@ -18,11 +20,15 @@ command-line execution remain outside the current phases.
 - `application/interfaces/route_validator.py`: route-validation protocol.
 - `application/interfaces/llm_client.py`: provider-neutral LLM completion protocol.
 - `application/interfaces/tool_executor.py`: allow-listed tool execution protocol.
+- `application/navigation_agent.py`: bounded LLM conversation and tool-call loop.
+- `application/navigation_tool_executor.py`: request interpretation,
+  incremental-planning, inspection, and deterministic finish tools.
 - `application/llm_contracts.py`: immutable messages, tool contracts, request
   interpretation, and constraint-update models.
 - `application/incremental_planning.py`: immutable planning snapshots and
   session-owned attempt accounting.
-- `application/planning_limits.py`: shared planning and failed-tool retry limits.
+- `application/planning_limits.py`: shared planning, tool-retry, and LLM
+  interaction limits.
 - `infrastructure/llm/`: validated provider configuration, strict contract
   conversion, and OpenAI-compatible/Ollama HTTP adapters.
 - `application/route_planning_service.py`: one-call batch generation and
@@ -91,8 +97,9 @@ and set `OLLAMA_MODEL` to an installed model. `OLLAMA_BASE_URL` defaults to
 `http://localhost:11434`; the native `/api/chat` interface is used, including
 its documented [tool-definition and tool-call format](https://docs.ollama.com/api/chat).
 Ollama's documented tool-call objects do not include call IDs; the adapter
-assigns local IDs when needed and sends tool-result messages in conversation
-order.
+assigns local IDs when needed. For tool-result messages it resolves the call ID
+against the preceding assistant calls and includes the matching `tool_name`;
+unmatched or out-of-order results are rejected.
 
 The provider clients use synchronous HTTP with a configurable timeout. Creating
 or importing a provider client does not make a network request; a request is
@@ -103,8 +110,68 @@ Run the suite with `python -m pytest tests/unit -v`; no provider credentials
 are needed.
 
 Phase 6B provides provider connectivity and contract conversion only. It does
-not implement the agent loop, tool execution orchestration, request
-interpretation workflow, session persistence, or CLI.
+not include session persistence or the CLI/file-writing entry point.
+
+## Phase 6C agent workflow
+
+`NavigationAgent.run(request, scene)` returns an immutable
+`FinalNavigationResult`. The caller can serialize it with the existing
+`ResultSerializer` and supplied schema. The agent coordinates the LLM only; it
+does not calculate coordinates, route geometry, metrics, validation, ranking,
+or feasibility proofs.
+
+```text
+Natural-language request
+  -> NavigationAgent + provider-neutral LLMClient
+  -> allow-listed NavigationToolExecutor
+  -> IncrementalPlanningSession
+  -> RoutePlanningService -> deterministic generator + validator
+  -> deterministic RouteSelector -> ResultBuilder
+  -> FinalNavigationResult -> caller's ResultSerializer
+```
+
+The LLM receives four tools:
+
+| Tool | Responsibility |
+| --- | --- |
+| `interpret_request` | Return a structured goal, requested route count (1–3), and only supported constraint updates. The existing scene start and goal coordinates cannot be changed through this tool. |
+| `request_next_batch` | Complete exactly one generator-plus-validation attempt and return counts, failure reasons, and budget state. |
+| `inspect_planning` | Read attempt, candidate, validity, empty-batch, and session-finished summaries. |
+| `finish_planning` | Invoke the existing session finish operation and deterministic selector once. |
+
+Unspecified constraints are retained from the input scene. Obstacle updates
+must use the supported obstacle ID and min/max-coordinate form; arbitrary scene
+fields are rejected. Tool results are correlated to call IDs and returned as
+structured JSON text. Unknown tools, invalid arguments, exhausted limits, and
+incomplete final results produce controlled errors rather than fabricated
+routes or success statuses.
+
+Planning and LLM interaction limits are independent. Each completed batch,
+including an empty batch, consumes one of the 12 planning attempts; a failed
+generator-plus-validation operation does not consume an attempt. The agent
+defaults to 24 LLM interactions and accepts an `interaction_limit` from 1 to
+100 when constructed. Failed tool calls have at most three retry opportunities
+per request, counted separately from planning attempts. Once the planning
+budget is exhausted, the agent finalizes through deterministic selection; an
+empty batch or exhausted budget is never reported as proof of infeasibility.
+
+The requested route count is retained as interpretation metadata. To preserve
+the existing Phase 5C output contract, deterministic selection may return up
+to three routes, and `ok` continues to require exactly three. No result model,
+schema, or serializer semantics were changed for this phase.
+
+Example interaction: the model calls `interpret_request`, inspects the initial
+state if needed, requests one batch, reviews validation failures, optionally
+requests another batch, then calls `finish_planning`. If it stops with ordinary
+text, the agent only returns a result if deterministic finalization satisfies
+the existing result contract; otherwise it returns a controlled error.
+
+Run the existing offline unit suite with
+`./.venv/bin/python -m pytest tests/unit -q`. Provider tests use mocked HTTP
+transports; agent tests use scripted LLM clients and deterministic test doubles,
+so no credentials, Ollama server, or external network are needed. The original
+assignment's `run.py` interface, persistent `--session` handling, and
+`logs/` event files remain subsequent integration work.
 
 The segment-to-AABB operation partitions the segment parameter interval at
 every crossing of an AABB face. Within each interval, the set of coordinates
