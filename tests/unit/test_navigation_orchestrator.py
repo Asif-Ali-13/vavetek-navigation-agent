@@ -91,7 +91,11 @@ def _selection(
     }
     candidates_by_id = {candidate.candidate_id: candidate for candidate in candidates}
     selected = tuple(
-        RankedRoute(rank, candidates_by_id[candidate_id], validations_by_id[candidate_id])
+        RankedRoute(
+            rank,
+            candidates_by_id[candidate_id],
+            validations_by_id[candidate_id],
+        )
         for rank, candidate_id in enumerate(selected_ids, start=1)
     )
     valid_count = sum(result.is_valid for result in validation_results)
@@ -130,7 +134,11 @@ class FakePlanningService(RoutePlanningService):
         self.calls.append((scene, attempt_number, tuple(previously_generated)))
         if self.error is not None:
             raise self.error
-        batch = self.batches[attempt_number - 1]
+        batch = (
+            self.batches[attempt_number - 1]
+            if attempt_number <= len(self.batches)
+            else ()
+        )
         if isinstance(batch, RouteGenerationBatchResult):
             return batch
         candidates = batch
@@ -184,8 +192,9 @@ def test_three_valid_distinct_routes_are_returned_by_selector() -> None:
         route.candidate.candidate_id
         for route in result.selection_result.selected_routes
     ) == tuple(candidate.candidate_id for candidate in candidates)
-    assert result.attempt_count == 2
-    assert len(planning_service.calls) == 2
+    assert result.attempt_count == 12
+    assert result.first_empty_batch_attempt == 2
+    assert len(planning_service.calls) == 12
 
 
 def test_multiple_batches_accumulate_candidates_and_matching_results() -> None:
@@ -203,15 +212,17 @@ def test_multiple_batches_accumulate_candidates_and_matching_results() -> None:
         "second",
         "third",
     )
-    assert [call[1:] for call in planning_service.calls] == [
-        (1, ()),
-        (2, first_batch),
-        (3, (*first_batch, *second_batch)),
+    assert [call[1] for call in planning_service.calls] == list(range(1, 13))
+    assert [call[2] for call in planning_service.calls[:3]] == [
+        (),
+        first_batch,
+        (*first_batch, *second_batch),
     ]
     assert selector.calls == [
         (scene, result.candidates, result.validation_results)
     ]
-    assert result.attempt_count == 3
+    assert result.attempt_count == 12
+    assert result.first_empty_batch_attempt == 3
 
 
 def test_invalid_candidates_are_retained_and_sent_with_evidence_to_selector() -> None:
@@ -257,18 +268,19 @@ def test_attempt_limit_is_twelve_and_counts_batches_not_candidates() -> None:
     assert selector.calls[0][1] == result.candidates
 
 
-def test_empty_batch_stops_planning_without_claiming_infeasibility() -> None:
+def test_empty_batch_is_not_infeasibility_and_attempts_continue() -> None:
     planning_service = FakePlanningService(((),))
     selector = FakeSelector()
 
     result = NavigationOrchestrator(planning_service, selector).plan_routes(_scene())
 
-    assert result.attempt_count == 1
+    assert result.attempt_count == 12
+    assert result.first_empty_batch_attempt == 1
     assert result.candidates == ()
     assert result.validation_results == ()
     assert result.selection_result.selected_routes == ()
     assert result.selection_result.selection_reason is not None
-    assert len(planning_service.calls) == 1
+    assert len(planning_service.calls) == 12
     assert len(selector.calls) == 1
 
 

@@ -1,9 +1,11 @@
-# Vavetek Navigation Agent — Phases 1–5B
+# Vavetek Navigation Agent — Phases 1–5C Output Layer
 
 This project establishes the domain models, JSON scene parser, exact Euclidean
 geometry utilities, deterministic geometric route-candidate generation, and
-independent route validation and selection. LLM integration and command-line
-execution remain outside these phases.
+independent route validation and selection. Phase 5C adds immutable final-result
+models, result construction, JSON serialization, and validation against the
+assignment schema. LLM integration and command-line execution remain outside
+these phases.
 
 ## Project structure
 
@@ -16,6 +18,10 @@ execution remain outside these phases.
   validation orchestration with an immutable, ID-matched result.
 - `application/navigation_orchestrator.py`: bounded planning attempts and
   delegation of accumulated candidates and validation results to selection.
+- `application/result_models.py`: immutable final-result, shortfall, error,
+  constraint, and route-output models.
+- `application/result_builder.py`: status-safe construction from explicit
+  request context, scene, navigation evidence, and proof/error information.
 - `domain/models/route_candidate.py`: immutable candidate waypoints.
 - `domain/models/route_selection_result.py`: immutable ranked selection results.
 - `domain/models/route_validation_result.py`: immutable validation checks and
@@ -27,6 +33,8 @@ execution remain outside these phases.
 - `infrastructure/validation/`: deterministic route validator using the
   geometry abstraction.
 - `infrastructure/parsers/`: JSON-to-domain scene parser.
+- `infrastructure/serialization/`: assignment JSON serializer and supplied
+  JSON Schema validator.
 - `datasets/`: the three supplied public scene inputs.
 - `tests/unit/`: focused model, parser, and geometry tests.
 
@@ -84,11 +92,13 @@ route generator does not enforce attempt accounting; the application layer is
 responsible for this limit.
 
 `RoutePlanningService` coordinates one generator call and validation cycle.
-`NavigationOrchestrator` invokes it for up to 12 successful logical attempts,
-passing all prior candidates each time. Planning stops when a batch is empty or
-the attempt limit is reached, after which all candidates and their matching
-validation results are passed to the selector. An empty batch or exhausted
-attempt budget is not a proof of scene infeasibility.
+`NavigationOrchestrator` invokes it for up to 12 attempts, passing all prior
+candidates each time. It records the first empty batch but continues making
+actual service calls to the 12-attempt limit. This permits `not_found` and
+budget-exhausted shortfalls to report 12 only after 12 calls; the first empty
+batch remains separately available as evidence. The deterministic generator
+may return further empty batches once its bounded proposal pool is exhausted.
+Neither an empty batch nor exhaustion of that pool proves scene infeasibility.
 
 `GeometricRouteValidator` checks the waypoint count, endpoints, bounds,
 altitude, obstacle clearance, and route distance. Bounds and altitude are
@@ -101,11 +111,45 @@ For a scene with no obstacles, the clearance check passes vacuously and
 `min_clearance_m` is `null` in the domain result because the minimum over an
 empty obstacle set is undefined.
 
-The current result schema needs review before serialization of all Phase 3
-results: it requires numeric `min_clearance_m` even when there are no obstacles,
-and its rejected-route `failed_checks` values cannot express failed waypoint
-count or start/goal checks. Do not substitute misleading metrics or check
-names; resolve these schema cases in the application/output phase.
+## Phase 5C result contract
+
+`ResultBuilder` consumes the request, validated scene (when available),
+`NavigationResult`, and explicit shortfall or error evidence. It does not rerun
+generation, validation, or selection. It returns an immutable
+`FinalNavigationResult`; the `ResultSerializer` maps that model to JSON and
+validates it with the supplied schema. The caller supplies the schema path,
+which in this workspace is
+`../Vavetek_Assignment/schema/result.schema.json`. Serialization returns JSON
+text and does not write files.
+
+Statuses are evidence-gated: three selected routes produce `ok`; one or two
+produce `partial` with a supplied proof or the 12-attempt budget shortfall;
+`infeasible` requires explicit proof evidence; `not_found` requires zero
+selected routes and 12 actual attempts; errors produce no routes and carry an
+error object. Empty batches are never used as infeasibility proof. The first
+empty-batch attempt is preserved on `NavigationResult`, separately from the
+actual attempt count.
+
+The supplied schema has two unresolved representation limits, and this code
+does not alter the schema or invent values:
+
+- The validator correctly keeps `min_clearance_m` as `null` when no obstacles
+  exist, while the schema requires a number. The result model preserves `None`;
+  the serializer raises `ResultSerializationError` rather than emitting an
+  invalid or fabricated metric.
+- The schema requires a non-empty `scene_id` even for errors. The builder
+  preserves a valid raw ID, but raises `ResultContractError` when none exists;
+  it does not synthesize one.
+
+Rejected routes are optional. The builder includes only routes whose complete
+failed-check list is supported by the schema and whose waypoint count is within
+the schema range. Other rejected candidates are omitted, not relabeled or
+partially reported.
+
+The supplied schema is outside this application repository, so a deployed
+caller must provide that schema (unchanged) to `ResultSchemaValidator`. The
+current phase still does not provide the assignment's CLI/file-writing entry
+point.
 
 `GeometricRouteSelector` considers only candidates whose matching validation
 result is valid. It selects the highest-ranked mutually distinct set of up to
