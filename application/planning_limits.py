@@ -1,0 +1,6 @@
+"""Shared limits for planning and tool-call contracts."""
+
+MAX_PLANNING_ATTEMPTS = 12
+MAX_TOOL_CALL_RETRIES = 3
+DEFAULT_LLM_INTERACTION_LIMIT = 24
+MAX_LLM_INTERACTION_LIMIT = 100

@@ -6,10 +6,11 @@ from enum import Enum
 import math
 from numbers import Real
 
+from application.planning_limits import MAX_PLANNING_ATTEMPTS
 from domain.models.point import Point
 
 SCHEMA_VERSION = "1.0"
-MAX_ATTEMPTS = 12
+MAX_ATTEMPTS = MAX_PLANNING_ATTEMPTS
 
 
 class ResultStatus(str, Enum):

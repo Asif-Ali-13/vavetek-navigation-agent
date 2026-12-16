@@ -1,14 +1,22 @@
 """Tests for bounded application-level route-planning orchestration."""
 
 from collections.abc import Sequence
+from dataclasses import FrozenInstanceError
 
 import pytest
 
+from application.incremental_planning import (
+    IncrementalPlanningSession,
+    PlanningLimitReached,
+)
 from application.interfaces.route_selector import RouteSelector
 from application.navigation_orchestrator import (
     NavigationOrchestrator,
     NavigationResult,
 )
+from application.result_builder import ResultBuilder, ResultContractError
+from application.result_models import RequestContext
+from domain.exceptions import DomainValidationError
 from application.route_planning_service import (
     RouteGenerationBatchResult,
     RoutePlanningService,
@@ -320,3 +328,138 @@ def test_repeated_runs_produce_identical_results() -> None:
         ).plan_routes(scene)
 
     assert run() == run()
+
+
+def test_incremental_requests_complete_one_batch_with_sequential_attempt_numbers() -> None:
+    scene = _scene()
+    batches = ((_candidate("first"),), (_candidate("second"),))
+    planning_service = FakePlanningService(batches)
+    session = NavigationOrchestrator(
+        planning_service, FakeSelector()
+    ).start_planning(scene)
+
+    first_batch = session.request_next_batch()
+    first_snapshot = session.snapshot()
+
+    assert first_batch.attempt_number == 1
+    assert first_snapshot.attempt_count == 1
+    assert first_snapshot.candidates == batches[0]
+    assert first_snapshot.validation_results == first_batch.validation_results
+    assert first_snapshot.remaining_attempts == 11
+    assert len(planning_service.calls) == 1
+
+    second_batch = session.request_next_batch()
+    second_snapshot = session.snapshot()
+
+    assert second_batch.attempt_number == 2
+    assert second_snapshot.attempt_count == 2
+    assert second_snapshot.candidates == (*batches[0], *batches[1])
+    assert len(second_snapshot.validation_results) == 2
+    assert len(planning_service.calls) == 2
+
+
+def test_incremental_session_counts_empty_batches_and_rejects_thirteenth_request() -> None:
+    planning_service = FakePlanningService(((),))
+    session = NavigationOrchestrator(
+        planning_service, FakeSelector()
+    ).start_planning(_scene())
+
+    for expected_attempt in range(1, 13):
+        batch = session.request_next_batch()
+        assert batch.attempt_number == expected_attempt
+        assert session.snapshot().attempt_count == expected_attempt
+
+    snapshot = session.snapshot()
+    assert snapshot.candidates == ()
+    assert snapshot.validation_results == ()
+    assert snapshot.first_empty_batch_attempt == 1
+    assert snapshot.remaining_attempts == 0
+    with pytest.raises(PlanningLimitReached):
+        session.request_next_batch()
+    assert len(planning_service.calls) == 12
+
+
+def test_failed_batch_does_not_commit_state_or_consume_attempt_number() -> None:
+    planning_service = FakePlanningService(((_candidate("candidate"),),))
+    planning_service.error = RuntimeError("batch failed")
+    session = NavigationOrchestrator(
+        planning_service, FakeSelector()
+    ).start_planning(_scene())
+
+    with pytest.raises(RuntimeError, match="batch failed"):
+        session.request_next_batch()
+
+    failed_snapshot = session.snapshot()
+    assert failed_snapshot.attempt_count == 0
+    assert failed_snapshot.candidates == ()
+    assert failed_snapshot.validation_results == ()
+
+    planning_service.error = None
+    batch = session.request_next_batch()
+    assert planning_service.calls[-1][1] == 1
+    assert batch.attempt_number == 1
+    assert session.snapshot().attempt_count == 1
+
+
+def test_snapshot_is_immutable_and_finish_selects_all_evidence_once() -> None:
+    scene = _scene()
+    first = (_candidate("first"),)
+    second = (_candidate("second"),)
+    planning_service = FakePlanningService((first, second))
+    selector = FakeSelector(("first", "second"))
+    session = NavigationOrchestrator(planning_service, selector).start_planning(scene)
+
+    session.request_next_batch()
+    session.request_next_batch()
+    snapshot = session.snapshot()
+
+    with pytest.raises(AttributeError):
+        getattr(snapshot.candidates, "append")(_candidate("other"))
+    with pytest.raises(FrozenInstanceError):
+        setattr(snapshot, "attempt_count", 3)
+
+    result = session.finish()
+    repeated_result = session.finish()
+
+    assert result is repeated_result
+    assert selector.calls == [
+        (scene, (*first, *second), result.validation_results)
+    ]
+    assert result.candidates == snapshot.candidates
+    assert result.validation_results == snapshot.validation_results
+    assert len(selector.calls) == 1
+    with pytest.raises(DomainValidationError, match="already been finished"):
+        session.request_next_batch()
+
+
+def test_early_finish_does_not_claim_budget_exhaustion_or_infeasibility() -> None:
+    planning_service = FakePlanningService(((),))
+    session = NavigationOrchestrator(
+        planning_service, FakeSelector()
+    ).start_planning(_scene())
+    session.request_next_batch()
+
+    result = session.finish()
+
+    assert result.attempt_count == 1
+    assert result.first_empty_batch_attempt == 1
+    with pytest.raises(
+        ResultContractError, match="before twelve attempts and no infeasibility proof"
+    ):
+        ResultBuilder().build(
+            RequestContext("Find routes", "orchestrator-test"),
+            _scene(),
+            result,
+        )
+
+
+def test_incremental_session_requires_a_completed_attempt_before_finish() -> None:
+    selector = FakeSelector()
+    session = IncrementalPlanningSession(_scene(), FakePlanningService(()), selector)
+
+    with pytest.raises(
+        DomainValidationError, match="At least one completed planning attempt"
+    ):
+        session.finish()
+
+    assert selector.calls == []
